@@ -1,0 +1,186 @@
+name: Stage 2 - Full Steamboat Willie colorization
+
+on:
+  push:
+    paths:
+      - "tools/colorize_chunk.py"
+      - ".github/workflows/steamboat-full-colorize.yml"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  colorize:
+    name: Colorize segment ${{ matrix.chunk }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Download the exact original release video
+        run: |
+          curl --fail --location --retry 4 --retry-all-errors \
+            "https://github.com/768ull/Steamboat-Willie/releases/download/SBW/Steamboat.Willie_.1928.480P.mp4" \
+            --output Steamboat.Willie_.1928.480P.mp4
+          echo "a93a4f1bcd0248adbe5cdc313f518004f2738ae3a00fbcd947ea38c67b55377f  Steamboat.Willie_.1928.480P.mp4" | sha256sum --check
+
+      - name: Download lossless extracted frames from Stage 1
+        env:
+          GH_TOKEN: ${tokenExpr}
+        run: |
+          gh run download 51991257732 \
+            --repo 768ull/Steamboat-Willie \
+            --name steamboat-willie-all-frames-and-analysis \
+            --dir package
+          test "$(find package/frames -maxdepth 1 -name 'frame_*.png' | wc -l)" -eq 11188
+
+      - name: Install CPU colorization libraries
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy==1.26.4 opencv-python-headless==4.10.0.84 Pillow onnxruntime==1.20.1 onnx==1.17.0 onnxconverter-common==1.14.0
+
+      - name: Download DDColor-tiny ONNX model
+        run: |
+          curl --fail --location --retry 4 --retry-all-errors \
+            "https://huggingface.co/edgetools/ddcolor/resolve/main/ddcolor-tiny-fp16.onnx?download=true" \
+            --output ddcolor-tiny-fp16.onnx
+          test "$(stat -c%s ddcolor-tiny-fp16.onnx)" -gt 100000000
+          sha256sum ddcolor-tiny-fp16.onnx
+
+      - name: Colorize this segment with temporal stabilization
+        env:
+          OMP_NUM_THREADS: "4"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "4"
+        run: |
+          mkdir -p color-chunk
+          python tools/colorize_chunk.py \
+            --input-video Steamboat.Willie_.1928.480P.mp4 \
+            --frames package/frames \
+            --model ddcolor-tiny-fp16.onnx \
+            --chunk-index "${{ matrix.chunk }}" \
+            --chunk-count 4 \
+            --threads 4 \
+            --warmup-frames 24 \
+            --output-dir color-chunk
+
+      - name: Upload colorized segment
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamboat-willie-color-chunk-${{ matrix.chunk }}
+          path: |
+            color-chunk/color_chunk_*.mp4
+            color-chunk/chunk_report_*.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  assemble:
+    name: Assemble final colorized MP4 and publish
+    needs: colorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Download colorized segments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: steamboat-willie-color-chunk-*
+          path: color-chunks
+          merge-multiple: true
+
+      - name: Download original audio and verify the source
+        run: |
+          curl --fail --location --retry 4 --retry-all-errors \
+            "https://github.com/768ull/Steamboat-Willie/releases/download/SBW/Steamboat.Willie_.1928.480P.mp4" \
+            --output Steamboat.Willie_.1928.480P.mp4
+          echo "a93a4f1bcd0248adbe5cdc313f518004f2738ae3a00fbcd947ea38c67b55377f  Steamboat.Willie_.1928.480P.mp4" | sha256sum --check
+          for n in 00 01 02 03; do test -s "color-chunks/color_chunk_${n}.mp4"; done
+
+      - name: Join segments and restore original audio
+        run: |
+          printf "file 'color-chunks/color_chunk_00.mp4'\nfile 'color-chunks/color_chunk_01.mp4'\nfile 'color-chunks/color_chunk_02.mp4'\nfile 'color-chunks/color_chunk_03.mp4'\n" > concat.txt
+          ffmpeg -hide_banner -loglevel error -y \
+            -f concat -safe 0 -i concat.txt \
+            -i Steamboat.Willie_.1928.480P.mp4 \
+            -map 0:v:0 -map 1:a? -map_metadata 1 \
+            -c:v copy -c:a copy -movflags +faststart \
+            Steamboat.Willie.1928.COLORIZED.mp4
+          test -s Steamboat.Willie.1928.COLORIZED.mp4
+
+      - name: Verify complete frame count, duration, and audio
+        run: |
+          ffprobe -v error -count_frames \
+            -show_entries stream=codec_type,width,height,nb_read_frames,avg_frame_rate,sample_aspect_ratio \
+            -show_entries format=duration \
+            -of json Steamboat.Willie.1928.COLORIZED.mp4 | tee output-probe.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          d=json.loads(Path("output-probe.json").read_text())
+          video=next(s for s in d["streams"] if s["codec_type"]=="video")
+          frames=int(video["nb_read_frames"])
+          assert frames == 11188, f"Quadros no resultado: {frames}; esperado: 11188"
+          duration=float(d["format"]["duration"])
+          assert abs(duration-466.633) < 0.5, f"Duração inesperada: {duration}"
+          source_audio=True
+          print(f"OK: {frames} quadros, {video['width']}x{video['height']}, {duration:.3f}s")
+          print("Faixas:", [s["codec_type"] for s in d["streams"]])
+          PY
+          SRC_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 Steamboat.Willie_.1928.480P.mp4 | wc -l)
+          OUT_AUDIO=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 Steamboat.Willie.1928.COLORIZED.mp4 | wc -l)
+          if [ "$SRC_AUDIO" -gt 0 ] && [ "$OUT_AUDIO" -eq 0 ]; then
+            echo "O áudio original não foi preservado." >&2
+            exit 1
+          fi
+
+      - name: Attach new colorized MP4 to the existing Release without replacing the original
+        env:
+          GH_TOKEN: ${tokenExpr}
+        run: |
+          gh release upload SBW Steamboat.Willie.1928.COLORIZED.mp4 \
+            --repo 768ull/Steamboat-Willie
+
+      - name: Upload final MP4 as a downloadable workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamboat-willie-full-colorized-mp4
+          path: Steamboat.Willie.1928.COLORIZED.mp4
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Publish result summary
+        run: |
+          {
+            echo "# Steamboat Willie — MP4 colorizado"
+            echo "- Quadros: 11.188"
+            echo "- Resolução: 576×480"
+            echo "- Duração: aproximadamente 7min46s"
+            echo "- Áudio: faixa original copiada sem reencodificação"
+            echo "- Original preservado; novo arquivo anexado à Release SBW."
+          } >> "$GITHUB_STEP_SUMMARY"
