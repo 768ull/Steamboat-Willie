@@ -26,6 +26,25 @@ def make_session(model: Path, threads: int):
     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     return ort.InferenceSession(str(model), sess_options=opts, providers=["CPUExecutionProvider"])
 
+def load_session(model: Path, threads: int):
+    try:
+        return make_session(model, threads), model, "native-model-precision"
+    except Exception as first_error:
+        # Some CPU Execution Provider builds do not implement float16 kernels.
+        # Convert weights to float32 while keeping model I/O semantics unchanged.
+        try:
+            import onnx
+            from onnxconverter_common.float16 import convert_float16_to_float32
+            model32 = model.with_name(model.stem + "-fp32.onnx")
+            converted = convert_float16_to_float32(onnx.load(str(model)))
+            onnx.save(converted, str(model32))
+            return make_session(model32, threads), model32, "converted-fp32-for-cpu"
+        except Exception as conversion_error:
+            raise RuntimeError(
+                "Falha ao abrir o ONNX no CPU e também ao converter FP16 para FP32. "
+                f"Erro inicial: {first_error}; erro da conversão: {conversion_error}"
+            ) from conversion_error
+
 def colorize(session, input_name: str, output_name: str, bgr: np.ndarray):
     h, w = bgr.shape[:2]
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -69,7 +88,7 @@ def main():
     ap.add_argument("--indices", type=int, nargs="*", default=DEFAULT_INDICES)
     args = ap.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    session = make_session(args.model, args.threads)
+    session, active_model, precision_mode = load_session(args.model, args.threads)
     inp, out = session.get_inputs()[0].name, session.get_outputs()[0].name
     results, timings = [], []
     for idx in args.indices:
@@ -89,6 +108,9 @@ def main():
     summary = {
         "model": args.model.name,
         "model_sha256": sha256(args.model),
+        "active_model": active_model.name,
+        "active_model_sha256": sha256(active_model),
+        "precision_mode": precision_mode,
         "provider": "CPUExecutionProvider",
         "input_shape": session.get_inputs()[0].shape,
         "output_shape": session.get_outputs()[0].shape,
