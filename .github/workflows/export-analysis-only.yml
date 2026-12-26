@@ -1,0 +1,58 @@
+name: Export Steamboat Willie visual audit
+
+on:
+  push:
+    paths:
+      - ".github/workflows/export-analysis-only.yml"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  export-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Download the completed frame extraction artifact
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          gh run download 51991257732 \
+            --repo 768ull/Steamboat-Willie \
+            --name steamboat-willie-all-frames-and-analysis \
+            --dir package
+
+      - name: Verify and package only visual audit files
+        run: |
+          test -f package/analysis/report.json
+          test -f package/analysis/frame_metrics.csv
+          test -d package/analysis/contact_sheets
+          mkdir -p audit-only
+          cp -a package/analysis/. audit-only/
+          du -sh audit-only
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("audit-only/report.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          print(json.dumps({
+              "resolution": f"{data['width']}x{data['height']}",
+              "fps": data["fps"],
+              "duration_seconds": data["duration_seconds"],
+              "expected_frames": data["frame_count"],
+              "extracted_frames": data["extracted_png_count"],
+              "scenes": data["scene_count"],
+              "all_frames_extracted": data["all_frames_extracted"],
+          }, indent=2))
+          PY
+
+      - name: Upload compact visual audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamboat-willie-visual-audit
+          path: audit-only/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 7
