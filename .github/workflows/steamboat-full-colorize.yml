@@ -43,7 +43,7 @@ jobs:
 
       - name: Download lossless extracted frames from Stage 1
         env:
-          GH_TOKEN: ${tokenExpr}
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh run download 51991257732 \
             --repo 768ull/Steamboat-Willie \
@@ -160,7 +160,7 @@ jobs:
 
       - name: Attach new colorized MP4 to the existing Release without replacing the original
         env:
-          GH_TOKEN: ${tokenExpr}
+          GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload SBW Steamboat.Willie.1928.COLORIZED.mp4 \
             --repo 768ull/Steamboat-Willie
