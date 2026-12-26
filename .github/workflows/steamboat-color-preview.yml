@@ -1,0 +1,59 @@
+name: Stage 2 - DDColor neural colorization preview
+
+on:
+  push:
+    paths:
+      - "tools/ddcolor_preview.py"
+      - ".github/workflows/steamboat-color-preview.yml"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download extracted lossless frames from Stage 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51991257732 \
+            --repo 768ull/Steamboat-Willie \
+            --name steamboat-willie-all-frames-and-analysis \
+            --dir package
+
+      - name: Install CPU inference libraries
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy==1.26.4 opencv-python-headless==4.10.0.84 Pillow onnxruntime==1.20.1
+
+      - name: Download DDColor-tiny ONNX model
+        run: |
+          curl --fail --location --retry 4 --retry-all-errors \
+            "https://huggingface.co/edgetools/ddcolor/resolve/main/ddcolor-tiny-fp16.onnx?download=true" \
+            --output ddcolor-tiny-fp16.onnx
+          test "$(stat -c%s ddcolor-tiny-fp16.onnx)" -gt 100000000
+          sha256sum ddcolor-tiny-fp16.onnx
+
+      - name: Run colorization preview on representative frames
+        run: |
+          python tools/ddcolor_preview.py \
+            --frames package/frames \
+            --model ddcolor-tiny-fp16.onnx \
+            --output ddcolor-preview \
+            --threads 2
+
+      - name: Upload preview for visual review
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamboat-willie-ddcolor-preview
+          path: ddcolor-preview/
+          if-no-files-found: error
+          compression-level: 3
+          retention-days: 7
