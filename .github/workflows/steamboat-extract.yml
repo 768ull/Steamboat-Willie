@@ -1,0 +1,67 @@
+name: Extract and audit every Steamboat Willie frame
+
+on:
+  push:
+    paths:
+      - ".github/workflows/steamboat-extract.yml"
+      - "tools/extract_analyze.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract-and-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install analysis libraries
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy<2" opencv-python-headless==4.10.0.84 Pillow scenedetect==0.6.4
+
+      - name: Download the exact original Release asset
+        run: |
+          curl --fail --location --retry 4 --retry-all-errors \
+            "https://github.com/768ull/Steamboat-Willie/releases/download/SBW/Steamboat.Willie_.1928.480P.mp4" \
+            --output Steamboat.Willie_.1928.480P.mp4
+          echo "a93a4f1bcd0248adbe5cdc313f518004f2738ae3a00fbcd947ea38c67b55377f  Steamboat.Willie_.1928.480P.mp4" | sha256sum --check
+
+      - name: Extract all decoded frames and analyze them
+        run: |
+          python tools/extract_analyze.py \
+            --input Steamboat.Willie_.1928.480P.mp4 \
+            --output steamboat-output
+
+      - name: Publish extraction report in job summary
+        if: always()
+        run: |
+          if [ -f steamboat-output/analysis/SUMMARY.md ]; then
+            cat steamboat-output/analysis/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "A extração/análise não terminou; consulte os logs deste job." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload all extracted frames and analysis
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: steamboat-willie-all-frames-and-analysis
+          path: steamboat-output/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
